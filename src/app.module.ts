@@ -16,6 +16,7 @@ import { AssessmentsModule } from './modules/assessments/assessments.module';
 import { AdminModule } from './modules/admin/admin.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { Phase4Module } from './modules/phase4/phase4.module';
+import { ReelsModule } from './modules/reels/reels.module';
 
 @Module({
   imports: [
@@ -24,7 +25,7 @@ import { Phase4Module } from './modules/phase4/phase4.module';
     DbModule,
     JwtModule.register({ global: true }),
     ThrottlerModule.forRoot([{ ttl: 60000, limit: 300 }]),
-    AuthModule, CatalogModule, CareersModule, UsersModule, AssessmentsModule, AdminModule, PaymentsModule, Phase4Module,
+    AuthModule, CatalogModule, CareersModule, UsersModule, AssessmentsModule, AdminModule, PaymentsModule, Phase4Module, ReelsModule,
   ],
   controllers: [HealthController],
   providers: [
