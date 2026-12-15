@@ -129,7 +129,7 @@ export class PaymentsService {
     const senderInvoiceNo = `CH${Date.now().toString(36).toUpperCase()}${randomBytes(3).toString('hex').toUpperCase()}`;
     const callbackToken = randomBytes(24).toString('hex');
     const base = qpayCallbackBase({ QPAY_CALLBACK_URL: this.cfg.get<string>('QPAY_CALLBACK_URL'), PUBLIC_API_URL: this.cfg.get<string>('PUBLIC_API_URL') }, this.cfg.get('PORT') ?? 4100);
-    const inv = await provider.createInvoice({ senderInvoiceNo, amount, description: `Chiglel: ${product.key}`, callbackUrl: `${base}/${callbackToken}` });
+    const inv = await provider.createInvoice({ senderInvoiceNo, amount, description: `Temuul: ${product.key}`, callbackUrl: `${base}/${callbackToken}` });
 
     const doc = await this.payments.create({
       userId, productKey, targetId: target, amount, currency: 'MNT', status: 'pending', senderInvoiceNo, callbackToken, idempotencyKey, provider: provider.name,

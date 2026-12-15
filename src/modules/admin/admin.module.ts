@@ -1,6 +1,6 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, Injectable, Module, NotFoundException, Param, Patch, Post, Query } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { publicCache } from '../../common/ttl-cache';
+import { publicCache, TtlCache } from '../../common/ttl-cache';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { AdminAuditLog, Assessment, AssessmentAttempt, AssessmentQuestion, Career, CareerCategory, ContentSource, Country, MasterField, Payment, PaymentProduct, Program, Skill, University, User } from '../../schemas';
@@ -11,7 +11,7 @@ import { deriveUniversity } from '../catalog/catalog.service';
 import { AssessmentsModule } from '../assessments/assessments.module';
 import { AssessmentsService } from '../assessments/assessments.service';
 import { AdminToolsController } from './tools.controller';
-import { findUnsafeUrls, str } from '../../common/security';
+import { findUnsafeUrls, isTestEnv, str } from '../../common/security';
 
 const STRIP = ['_id', 'id', '__v', 'createdAt', 'updatedAt', 'deletedAt'];
 
@@ -174,6 +174,7 @@ export class AdminAssessmentsController {
     const a = await this.assessments.findOneAndUpdate({ key }, { $set: JSON.parse(JSON.stringify({ title, subtitle, description, scoringConfig, sections })) }, { returnDocument: "after" });
     if (!a) throw new NotFoundException({ code: 'NOT_FOUND', message: 'Тест олдсонгүй.' });
     await this.audit.log(u, 'update', 'assessments', key);
+    publicCache.clear();
     return a;
   }
 
@@ -210,9 +211,14 @@ export class AdminAssessmentsController {
   @Post(':key/publish') @HttpCode(200) async publish(@CurrentUser() u: any, @Param('key') key: string) {
     const r = await this.svc.publish(key, u.email);
     await this.audit.log(u, 'publish', 'assessments', key, r);
+    publicCache.clear();
     return r;
   }
 }
+
+/** Админы тоон үзүүлэлт нээх бүрд aggregate ажиллуулахгүйн тулд 20 сек кэшлэнэ (зөвхөн админд, нийтийн кэш биш). */
+const adminStatsCache = new TtlCache(20_000, 10);
+const PAYMENT_HIDDEN_EMAILS = ['little01giant@gmail.com'];
 
 @ApiTags('admin')
 @Controller('admin')
@@ -224,20 +230,32 @@ export class AdminOverviewController {
     @InjectModel(AdminAuditLog.name) private logs: Model<AdminAuditLog>, @InjectModel(Payment.name) private payments: Model<Payment>,
   ) {}
 
+  /** Тест хийдэг админ/тусгай хаягуудын төлбөрийг жагсаалт, тоон үзүүлэлтээс хасна (DB-д хэвээр хадгалагдана). */
+  private async excludedPaymentUserIds() {
+    const rows = await this.users.find({ $or: [{ role: { $in: ['admin', 'super_admin'] } }, { email: { $in: PAYMENT_HIDDEN_EMAILS } }] }).select('_id').lean();
+    return rows.map((u) => u._id);
+  }
+
   @Roles('admin') @Get('billing/payments')
   async listPayments(@Query() q: any) {
     const { page, pageSize, skip } = parsePaging(q, 20, 100);
-    const filter: any = {};
+    const filter: any = { userId: { $nin: await this.excludedPaymentUserIds() } };
     if (str(q.status)) filter.status = str(q.status);
     if (str(q.productKey)) filter.productKey = str(q.productKey);
-    if (q.q) { const re = new RegExp(escapeRegex(String(q.q)), 'i'); filter.$or = [{ senderInvoiceNo: re }, { qpayInvoiceId: re }, { qpayPaymentId: re }]; }
+    if (str(q.q)) {
+      const re = new RegExp(escapeRegex(str(q.q)!), 'i');
+      const userIds = (await this.users.find({ $or: [{ email: re }, { name: re }] }).select('_id').limit(200).lean()).map((u) => u._id);
+      filter.$or = [{ senderInvoiceNo: re }, { qpayInvoiceId: re }, { qpayPaymentId: re }, ...(userIds.length ? [{ userId: { $in: userIds } }] : [])];
+    }
     const [rows, total] = await Promise.all([this.payments.find(filter).sort({ createdAt: -1 }).skip(skip).limit(pageSize).populate('userId', 'email name').lean(), this.payments.countDocuments(filter)]);
     return { items: rows.map((p: any) => ({ id: String(p._id), user: p.userId ? { email: p.userId.email, name: p.userId.name } : null, productKey: p.productKey, amount: p.amount, currency: p.currency, status: p.status, provider: p.provider, senderInvoiceNo: p.senderInvoiceNo, qpayInvoiceId: p.qpayInvoiceId ?? null, qpayPaymentId: p.qpayPaymentId ?? null, createdAt: p.createdAt, paidAt: p.paidAt ?? null, logs: p.logs })), total, page, pageSize };
   }
 
   @Roles('admin') @Get('billing/stats')
-  async paymentStats() {
-    const agg = await this.payments.aggregate([{ $group: { _id: { status: '$status', productKey: '$productKey' }, n: { $sum: 1 }, amount: { $sum: { $cond: [{ $eq: ['$status', 'paid'] }, '$amount', 0] } } } }]);
+  paymentStats() { return adminStatsCache.wrap('billing', () => this.computePaymentStats(), !isTestEnv(process.env.NODE_ENV)); }
+
+  private async computePaymentStats() {
+    const agg = await this.payments.aggregate([{ $match: { userId: { $nin: await this.excludedPaymentUserIds() } } }, { $group: { _id: { status: '$status', productKey: '$productKey' }, n: { $sum: 1 }, amount: { $sum: { $cond: [{ $eq: ['$status', 'paid'] }, '$amount', 0] } } } }]);
     const byStatus: Record<string, number> = {}; const byProduct: Record<string, { paid: number; revenue: number }> = {}; let revenue = 0;
     for (const a of agg) { byStatus[a._id.status] = (byStatus[a._id.status] ?? 0) + a.n; byProduct[a._id.productKey] ??= { paid: 0, revenue: 0 }; if (a._id.status === 'paid') { byProduct[a._id.productKey].paid += a.n; byProduct[a._id.productKey].revenue += a.amount; revenue += a.amount; } }
     return { revenueMnt: revenue, byStatus, byProduct };
